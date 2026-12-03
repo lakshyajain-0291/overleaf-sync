@@ -33,9 +33,15 @@ def write_firefox_cookies(path, host, cookies):
 def firefox_profile(tmp_path, monkeypatch):
     """Makes browser_cookie3 read Firefox's cookies from a file the test writes, instead of the user's profile"""
     browser_cookie3 = pytest.importorskip("browser_cookie3")
-    db = tmp_path / "cookies.sqlite"
-    real_firefox = browser_cookie3.firefox
-    monkeypatch.setattr(browser_cookie3, "firefox", lambda **kwargs: real_firefox(cookie_file=str(db), **kwargs))
+    profile = tmp_path / "Profiles" / "a1b2c3.default-release"
+    profile.mkdir(parents=True)
+    db = profile / "cookies.sqlite"
+
+    class FirefoxWithThisProfile(browser_cookie3.Firefox):
+        def __init__(self, cookie_file=None, domain_name="", key_file=None):
+            super().__init__(cookie_file or str(db), domain_name, key_file)
+
+    monkeypatch.setattr(browser_cookie3, "Firefox", FirefoxWithThisProfile)
     return db
 
 
