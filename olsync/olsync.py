@@ -238,7 +238,8 @@ def main(ctx, local, remote, project_name, auth_file, legacy_auth_file, sync_pat
     type=click.Choice(["any", *browsercookies.BROWSERS]),
     help="Log in without the login window, using the session of a browser that is already logged in to Overleaf "
     "(e.g. with Google or another single sign-on). Only Overleaf's session cookies are read from the browser. "
-    "Without a name, the supported browsers are tried in turn. Needs the `browser` extra.",
+    "All profiles of the browser are searched. Without a name, the supported browsers are tried in turn. Needs the "
+    "`browser` extra.",
 )
 @server_option
 @click.option("-v", "--verbose", "verbose", is_flag=True, help="Enable extended error logging.")
@@ -280,8 +281,7 @@ def login(ctx, auth_file, legacy_auth_file, use_cookie, browser, server, verbose
             "Login failed.",
             verbose,
         )
-        if browser == "any":
-            click.echo(f"Used the Overleaf session of {used_browser}.")
+        click.echo(f"Used the Overleaf session of {used_browser}.")
         return
     olbrowserlogin = load_browser_login()
     click.clear()
@@ -459,38 +459,56 @@ BROWSER_LOGIN_HINT = (
 
 def browser_login_handler(browser, path, server, cookie_names, verbose=False):
     """
-    Store the Overleaf session of a browser that is logged in. Each candidate session is validated by fetching the
-    CSRF token, so an expired session in one browser doesn't stop the search.
+    Store the Overleaf session of a browser that is logged in. Every profile of the browser is searched, and each
+    candidate session is validated by fetching the CSRF token, so an expired session in one browser or profile doesn't
+    stop the search.
     Params: browser (a name from browsercookies.BROWSERS, or "any" to try them all), path (auth file), server,
             cookie_names (session cookie names of the server, in the order to try), verbose (also list the
             browsers that could not be read when trying them all; most of them are usually not installed)
-    Returns: the name of the browser whose session was stored; raises a ClickException otherwise
+    Returns: the browser (and profile) whose session was stored, e.g. `chrome (profile "Work")`; raises a
+             ClickException otherwise
     """
     candidates = browsercookies.BROWSERS if browser == "any" else [browser]
     extra_cookies = [OVERLEAF_COM_LOAD_BALANCER_COOKIE] if server == BASE_URL else []
+    show_read_errors = browser != "any" or verbose
     problems = []
     for name in candidates:
         try:
-            cookies = browsercookies.read_session_cookies(name, server, cookie_names + extra_cookies)
+            profiles = browsercookies.list_profiles(name)
         except browsercookies.MissingLibraryError as e:
             raise click.ClickException(str(e))
         except browsercookies.BrowserReadError as e:
-            if browser != "any" or verbose:
+            if show_read_errors:
                 problems.append(f"{name} could not be read: {e}")
             continue
-        sessions = [cookie_name for cookie_name in cookie_names if cookie_name in cookies]
-        if not sessions:
-            if browser != "any":
-                problems.append(f"No Overleaf session found in {name}. Log in to {server} in {name} first.")
-            continue
-        for session_name in sessions:
-            login_cookies = {session_name: cookies[session_name]}
-            login_cookies.update({extra: cookies[extra] for extra in extra_cookies if extra in cookies})
-            csrf = OverleafClient(login_cookies, base_url=server).fetch_csrf()
-            if csrf is not None:
-                auth.save_auth(path, login_cookies, csrf, server)
-                return name
-        problems.append(f"{name} is not logged in to {server} any more (its session has expired). Log in there again.")
+        found_session = False
+        for profile in profiles:
+            label = name if profile.name is None else f'{name} (profile "{profile.name}")'
+            try:
+                cookies = browsercookies.read_session_cookies(
+                    name, server, cookie_names + extra_cookies, profile.cookie_file
+                )
+            except browsercookies.BrowserReadError as e:
+                if show_read_errors:
+                    problems.append(f"{label} could not be read: {e}")
+                continue
+            sessions = [cookie_name for cookie_name in cookie_names if cookie_name in cookies]
+            if not sessions:
+                continue
+            found_session = True
+            for session_name in sessions:
+                login_cookies = {session_name: cookies[session_name]}
+                login_cookies.update({extra: cookies[extra] for extra in extra_cookies if extra in cookies})
+                csrf = OverleafClient(login_cookies, base_url=server).fetch_csrf()
+                if csrf is not None:
+                    auth.save_auth(path, login_cookies, csrf, server)
+                    return label
+            problems.append(
+                f"{label} is not logged in to {server} any more (its session has expired). Log in there again."
+            )
+        if not found_session and browser != "any":
+            searched = "" if len(profiles) == 1 else f" (searched its {len(profiles)} profiles)"
+            problems.append(f"No Overleaf session found in {name}{searched}. Log in to {server} in {name} first.")
     if browser == "any":
         problems.insert(
             0,

@@ -1,6 +1,7 @@
 """`ols login --browser`: reuse the Overleaf session of a browser that is already logged in (#130)."""
 
 import http.cookiejar
+import json
 import sqlite3
 import sys
 import time
@@ -56,16 +57,21 @@ def rsps():
 def browsers(monkeypatch):
     """
     A fake browser_cookie3: `browsers.stores[name]` is the list of cookies of that browser (or an exception it raises);
-    `browsers.calls` records (browser, domain_name) of every read
+    `browsers.calls` records (browser, domain_name) of every read. For a browser with profiles,
+    `browsers.defaults[name]` is the cookie file its class finds (a real file, for list_profiles), `browsers.stores[(name, cookie_file)]` the
+    cookies of each profile, and `browsers.files_read` records the cookie file of every read.
     """
     fake = types.ModuleType("browser_cookie3")
     fake.stores = {}
     fake.calls = []
+    fake.defaults = {}
+    fake.files_read = []
 
     def loader(name):
         def load(cookie_file=None, domain_name="", key_file=None):
             fake.calls.append((name, domain_name))
-            store = fake.stores.get(name, [])
+            fake.files_read.append(cookie_file)
+            store = fake.stores.get((name, cookie_file), fake.stores.get(name, []))
             if isinstance(store, Exception):
                 raise store
             jar = http.cookiejar.CookieJar()
@@ -79,8 +85,16 @@ def browsers(monkeypatch):
 
     from olsync import browsercookies
 
+    def browser_class(name):
+        class FakeBrowser:
+            def __init__(self, cookie_file=None, domain_name="", key_file=None):
+                self.cookie_file = cookie_file or fake.defaults.get(name)
+
+        return FakeBrowser
+
     for name in browsercookies.BROWSERS:
         setattr(fake, name, loader(name))
+        setattr(fake, browsercookies.BROWSER_CLASSES[name], browser_class(name))
     monkeypatch.setitem(sys.modules, "browser_cookie3", fake)
     return fake
 
@@ -233,9 +247,9 @@ def firefox_cookie_db(path, cookies):
     db.close()
 
 
-def test_reads_a_real_firefox_cookie_database(tmp_path, monkeypatch):
+def test_reads_a_real_firefox_cookie_database(tmp_path):
     """The real browser_cookie3 parsing a Firefox cookie file, not a fake (skipped without the `browser` extra)"""
-    browser_cookie3 = pytest.importorskip("browser_cookie3")
+    pytest.importorskip("browser_cookie3")
     from olsync import browsercookies
 
     db = tmp_path / "cookies.sqlite"
@@ -250,7 +264,126 @@ def test_reads_a_real_firefox_cookie_database(tmp_path, monkeypatch):
             (".google.com", "SID", "google", in_a_year),
         ],
     )
-    real_firefox = browser_cookie3.firefox
-    monkeypatch.setattr(browser_cookie3, "firefox", lambda **kw: real_firefox(cookie_file=str(db), **kw))
-    cookies = browsercookies.read_session_cookies("firefox", "https://www.overleaf.com", ["overleaf_session2", "GCLB"])
+    cookies = browsercookies.read_session_cookies(
+        "firefox", "https://www.overleaf.com", ["overleaf_session2", "GCLB"], str(db)
+    )
     assert cookies == {"overleaf_session2": "s3cret", "GCLB": "lb"}
+
+
+def test_finds_the_session_in_another_real_firefox_profile(tmp_path, monkeypatch):
+    """
+    The real browser_cookie3 reads only Firefox's default profile; the other profiles next to it are found and read
+    too (skipped without the `browser` extra)
+    """
+    browser_cookie3 = pytest.importorskip("browser_cookie3")
+    from olsync import browsercookies
+
+    profiles = tmp_path / "Profiles"
+    in_a_year = int(time.time()) + 365 * 24 * 3600
+    for folder, cookies in [
+        ("a1b2c3.default-release", [(".google.com", "SID", "google", in_a_year)]),
+        ("d4e5f6.work", [(".overleaf.com", "overleaf_session2", "work-session", in_a_year)]),
+    ]:
+        (profiles / folder).mkdir(parents=True)
+        firefox_cookie_db(profiles / folder / "cookies.sqlite", cookies)
+    (profiles / "Crash Reports").mkdir()
+    default_db = str(profiles / "a1b2c3.default-release" / "cookies.sqlite")
+
+    class FirefoxWithTheseProfiles(browser_cookie3.Firefox):
+        def __init__(self, cookie_file=None, domain_name="", key_file=None):
+            super().__init__(cookie_file or default_db, domain_name, key_file)
+
+    monkeypatch.setattr(browser_cookie3, "Firefox", FirefoxWithTheseProfiles)
+
+    found = browsercookies.list_profiles("firefox")
+    assert [profile.name for profile in found] == ["default-release", "work"]
+    sessions = [
+        browsercookies.read_session_cookies("firefox", "https://www.overleaf.com", ["overleaf_session2"], p.cookie_file)
+        for p in found
+    ]
+    assert sessions == [{}, {"overleaf_session2": "work-session"}]
+
+
+def chrome_user_data(root, profiles, names=None, relative=("Cookies",)):
+    """A Chromium user data folder with an (empty) cookie file in each profile folder, and its `Local State`"""
+    for folder in profiles:
+        cookie_file = root.joinpath(folder, *relative)
+        cookie_file.parent.mkdir(parents=True, exist_ok=True)
+        cookie_file.touch()
+    if names is not None:
+        info = {folder: {"name": name} for folder, name in names.items()}
+        (root / "Local State").write_text(json.dumps({"profile": {"info_cache": info}}))
+    return {folder: str(root.joinpath(folder, *relative)) for folder in profiles}
+
+
+def test_the_session_is_found_in_another_chrome_profile(no_pyside, browsers, rsps, tmp_path):
+    """The default profile is logged out (or not logged in at all), another profile has the session"""
+    files = chrome_user_data(
+        tmp_path / "google-chrome",
+        ["Default", "Profile 1", "Profile 17"],
+        names={"Default": "Personal", "Profile 1": "College", "Profile 17": "Work"},
+    )
+    (tmp_path / "google-chrome" / "Profile 2").mkdir()  # A profile folder without cookies
+    browsers.defaults["chrome"] = files["Default"]
+    browsers.stores[("chrome", files["Default"])] = [make_cookie("overleaf_session2", "expired", ".overleaf.com")]
+    browsers.stores[("chrome", files["Profile 1"])] = [make_cookie("overleaf_session2", "valid", ".overleaf.com")]
+    browsers.stores[("chrome", files["Profile 17"])] = [make_cookie("overleaf_session2", "other", ".overleaf.com")]
+    rsps.add(responses.GET, PROJECT_URL, status=302, headers={"Location": "/login"})
+    dashboard_ok(rsps)
+    auth = tmp_path / ".olauth"
+    result = invoke("--browser", "chrome", "--auth-file", str(auth))
+    assert result.exit_code == 0, result.output
+    assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "valid"}
+    assert 'Used the Overleaf session of chrome (profile "College")' in result.output
+    # Default first, then stops at the first valid session
+    assert browsers.files_read == [files["Default"], files["Profile 1"]]
+
+
+def test_no_session_in_any_chrome_profile(no_pyside, browsers, tmp_path):
+    files = chrome_user_data(tmp_path / "google-chrome", ["Default", "Profile 1", "Profile 2"])
+    browsers.defaults["chrome"] = files["Default"]
+    auth = tmp_path / ".olauth"
+    result = invoke("--browser", "chrome", "--auth-file", str(auth))
+    assert result.exit_code != 0
+    assert "No Overleaf session found in chrome (searched its 3 profiles)" in result.output
+    assert browsers.files_read == [files["Default"], files["Profile 1"], files["Profile 2"]]
+    assert not auth.exists()
+
+
+def test_an_unreadable_chrome_profile_does_not_stop_the_search(no_pyside, browsers, rsps, tmp_path):
+    files = chrome_user_data(tmp_path / "google-chrome", ["Default", "Profile 1"])
+    browsers.defaults["chrome"] = files["Default"]
+    browsers.stores[("chrome", files["Default"])] = RuntimeError("database is locked")
+    browsers.stores[("chrome", files["Profile 1"])] = [make_cookie("overleaf_session2", "valid", ".overleaf.com")]
+    dashboard_ok(rsps)
+    auth = tmp_path / ".olauth"
+    result = invoke("--browser", "chrome", "--auth-file", str(auth))
+    assert result.exit_code == 0, result.output
+    assert 'chrome (profile "Profile 1")' in result.output  # No Local State: the folder name
+    assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "valid"}
+
+
+def test_chromium_profiles_are_listed_default_first_in_numeric_order(tmp_path):
+    from olsync import browsercookies
+
+    root = tmp_path / "User Data"
+    files = chrome_user_data(
+        root,
+        ["Profile 10", "Profile 9", "Default", "Guest Profile", "System Profile"],
+        relative=("Network", "Cookies"),  # Chrome on Windows
+    )
+    found = browsercookies.chromium_profiles(files["Profile 9"])
+    assert [profile.cookie_file for profile in found] == [files["Profile 9"], files["Default"], files["Profile 10"]]
+    assert [profile.name for profile in found] == ["Profile 9", "Default", "Profile 10"]
+
+
+def test_a_single_chromium_profile_or_no_profile_folders_have_no_profile_name(tmp_path):
+    from olsync import browsercookies
+
+    only_default = chrome_user_data(tmp_path / "chrome", ["Default"])["Default"]
+    assert browsercookies.chromium_profiles(only_default) == [browsercookies.Profile(None, only_default)]
+    # Opera keeps its cookies in the user data folder itself
+    opera = tmp_path / "opera" / "Cookies"
+    opera.parent.mkdir()
+    opera.touch()
+    assert browsercookies.chromium_profiles(str(opera)) == [browsercookies.Profile(None, str(opera))]
