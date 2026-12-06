@@ -57,44 +57,45 @@ def rsps():
 @pytest.fixture
 def browsers(monkeypatch):
     """
-    A fake browser_cookie3: `browsers.stores[name]` is the list of cookies of that browser (or an exception it raises);
-    `browsers.calls` records (browser, domain_name) of every read. For a browser with profiles,
-    `browsers.defaults[name]` is the cookie file its class finds (a real file, for list_profiles), `browsers.stores[(name, cookie_file)]` the
-    cookies of each profile, and `browsers.files_read` records the cookie file of every read.
+    A fake browser_cookie3 shaped like the real one: one class per browser, whose constructor fetches the cookie key
+    (counted in `browsers.keys_fetched`, e.g. a Keychain prompt on macOS) and whose `load()` reads `self.cookie_file`.
+    - `browsers.stores[name]`: the cookies of that browser, or an exception `load()` raises
+    - `browsers.stores[(name, cookie_file)]`: the cookies of one profile, for browsers with profiles
+    - `browsers.defaults[name]`: the cookie file the class finds (a real file, for list_profiles)
+    - `browsers.calls`: (browser, domain_name) of every `load()`; `browsers.files_read`: its cookie file
     """
     fake = types.ModuleType("browser_cookie3")
     fake.stores = {}
     fake.calls = []
     fake.defaults = {}
     fake.files_read = []
-
-    def loader(name):
-        def load(cookie_file=None, domain_name="", key_file=None):
-            fake.calls.append((name, domain_name))
-            fake.files_read.append(cookie_file)
-            store = fake.stores.get((name, cookie_file), fake.stores.get(name, []))
-            if isinstance(store, Exception):
-                raise store
-            jar = http.cookiejar.CookieJar()
-            for cookie in store:
-                # Like the real library: a substring match on the domain
-                if domain_name in cookie.domain:
-                    jar.set_cookie(cookie)
-            return jar
-
-        return load
-
-    from olsync import browsercookies
+    fake.keys_fetched = []
 
     def browser_class(name):
         class FakeBrowser:
             def __init__(self, cookie_file=None, domain_name="", key_file=None):
+                fake.keys_fetched.append(name)
                 self.cookie_file = cookie_file or fake.defaults.get(name)
+                self.domain_name = domain_name
+
+            def load(self):
+                fake.calls.append((name, self.domain_name))
+                fake.files_read.append(self.cookie_file)
+                store = fake.stores.get((name, self.cookie_file), fake.stores.get(name, []))
+                if isinstance(store, Exception):
+                    raise store
+                jar = http.cookiejar.CookieJar()
+                for cookie in store:
+                    # Like the real library: a substring match on the domain
+                    if self.domain_name in cookie.domain:
+                        jar.set_cookie(cookie)
+                return jar
 
         return FakeBrowser
 
+    from olsync import browsercookies
+
     for name in browsercookies.BROWSERS:
-        setattr(fake, name, loader(name))
         setattr(fake, browsercookies.BROWSER_CLASSES[name], browser_class(name))
     monkeypatch.setitem(sys.modules, "browser_cookie3", fake)
     return fake
@@ -248,7 +249,7 @@ def firefox_cookie_db(path, cookies):
     db.close()
 
 
-def test_reads_a_real_firefox_cookie_database(tmp_path):
+def test_reads_a_real_firefox_cookie_database(tmp_path, monkeypatch):
     """The real browser_cookie3 parsing a Firefox cookie file, not a fake (skipped without the `browser` extra)"""
     pytest.importorskip("browser_cookie3")
     from olsync import browsercookies
@@ -265,10 +266,21 @@ def test_reads_a_real_firefox_cookie_database(tmp_path):
             (".google.com", "SID", "google", in_a_year),
         ],
     )
-    cookies = browsercookies.read_session_cookies(
-        "firefox", "https://www.overleaf.com", ["overleaf_session2", "GCLB"], str(db)
-    )
+    use_firefox_profile(monkeypatch, str(db))
+    store = browsercookies.open_browser("firefox", "https://www.overleaf.com")
+    cookies = browsercookies.read_session_cookies(store, "https://www.overleaf.com", ["overleaf_session2", "GCLB"])
     assert cookies == {"overleaf_session2": "s3cret", "GCLB": "lb"}
+
+
+def use_firefox_profile(monkeypatch, cookie_file):
+    """Make the real browser_cookie3 find `cookie_file` as Firefox's default profile, instead of the user's"""
+    browser_cookie3 = pytest.importorskip("browser_cookie3")
+
+    class FirefoxWithThisProfile(browser_cookie3.Firefox):
+        def __init__(self, cookie_file_=None, domain_name="", key_file=None):
+            super().__init__(cookie_file_ or cookie_file, domain_name, key_file)
+
+    monkeypatch.setattr(browser_cookie3, "Firefox", FirefoxWithThisProfile)
 
 
 def test_finds_the_session_in_another_real_firefox_profile(tmp_path, monkeypatch):
@@ -276,7 +288,7 @@ def test_finds_the_session_in_another_real_firefox_profile(tmp_path, monkeypatch
     The real browser_cookie3 reads only Firefox's default profile; the other profiles next to it are found and read
     too (skipped without the `browser` extra)
     """
-    browser_cookie3 = pytest.importorskip("browser_cookie3")
+    pytest.importorskip("browser_cookie3")
     from olsync import browsercookies
 
     profiles = tmp_path / "Profiles"
@@ -288,21 +300,43 @@ def test_finds_the_session_in_another_real_firefox_profile(tmp_path, monkeypatch
         (profiles / folder).mkdir(parents=True)
         firefox_cookie_db(profiles / folder / "cookies.sqlite", cookies)
     (profiles / "Crash Reports").mkdir()
-    default_db = str(profiles / "a1b2c3.default-release" / "cookies.sqlite")
+    use_firefox_profile(monkeypatch, str(profiles / "a1b2c3.default-release" / "cookies.sqlite"))
 
-    class FirefoxWithTheseProfiles(browser_cookie3.Firefox):
-        def __init__(self, cookie_file=None, domain_name="", key_file=None):
-            super().__init__(cookie_file or default_db, domain_name, key_file)
-
-    monkeypatch.setattr(browser_cookie3, "Firefox", FirefoxWithTheseProfiles)
-
-    found = browsercookies.list_profiles("firefox")
+    store = browsercookies.open_browser("firefox", "https://www.overleaf.com")
+    found = browsercookies.list_profiles(store)
     assert [profile.name for profile in found] == ["default-release", "work"]
     sessions = [
-        browsercookies.read_session_cookies("firefox", "https://www.overleaf.com", ["overleaf_session2"], p.cookie_file)
+        browsercookies.read_session_cookies(store, "https://www.overleaf.com", ["overleaf_session2"], p.cookie_file)
         for p in found
     ]
     assert sessions == [{}, {"overleaf_session2": "work-session"}]
+
+
+def test_a_firefox_profile_is_read_with_its_own_session_store(tmp_path, monkeypatch):
+    """
+    Firefox keeps the cookies of the running session in the profile's session store, which browser_cookie3 reads
+    next to the cookie file. Reading another profile with the same object must not mix in the default profile's
+    session cookies (skipped without the `browser` extra)
+    """
+    pytest.importorskip("browser_cookie3")
+    from olsync import browsercookies
+
+    profiles = tmp_path / "Profiles"
+    for folder in ["a1b2c3.default-release", "d4e5f6.work"]:
+        (profiles / folder).mkdir(parents=True)
+        firefox_cookie_db(profiles / folder / "cookies.sqlite", [])
+    # Only the default profile is logged in, and only in its running session
+    session = {"windows": [{"cookies": [{"host": ".overleaf.com", "name": "overleaf_session2", "value": "default"}]}]}
+    (profiles / "a1b2c3.default-release" / "sessionstore.js").write_text(json.dumps(session))
+    use_firefox_profile(monkeypatch, str(profiles / "a1b2c3.default-release" / "cookies.sqlite"))
+
+    store = browsercookies.open_browser("firefox", "https://www.overleaf.com")
+    default, work = browsercookies.list_profiles(store)
+    read = lambda profile: browsercookies.read_session_cookies(  # noqa: E731
+        store, "https://www.overleaf.com", ["overleaf_session2"], profile.cookie_file
+    )
+    assert read(default) == {"overleaf_session2": "default"}
+    assert read(work) == {}
 
 
 def chrome_user_data(root, profiles, names=None, relative=("Cookies",)):
@@ -492,3 +526,18 @@ def test_an_auth_file_that_cannot_be_written_is_explained(no_pyside, browsers, r
     assert f"Could not save the login to `{auth}`" in result.output
     assert isinstance(result.exception, SystemExit)  # A clean error, no traceback
     assert not auth.exists()
+
+
+def test_the_cookie_key_is_fetched_once_per_browser_not_per_profile(no_pyside, browsers, rsps, tmp_path):
+    """
+    browser_cookie3 fetches the key in the browser object's constructor; on macOS that is a Keychain prompt. All
+    profiles are read with one object, so Chrome with 3 profiles asks once, not 4 times.
+    """
+    files = chrome_user_data(tmp_path / "google-chrome", ["Default", "Profile 1", "Profile 2"])
+    browsers.defaults["chrome"] = files["Default"]
+    browsers.stores[("chrome", files["Profile 2"])] = [make_cookie("overleaf_session2", "valid", ".overleaf.com")]
+    dashboard_ok(rsps)
+    result = invoke("--browser", "chrome", "--auth-file", str(tmp_path / ".olauth"))
+    assert result.exit_code == 0, result.output
+    assert browsers.keys_fetched == ["chrome"]
+    assert browsers.files_read == [files["Default"], files["Profile 1"], files["Profile 2"]]

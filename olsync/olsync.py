@@ -487,19 +487,20 @@ def find_browser_sessions(browser, server, cookie_names, verbose=False):
     found = []
     for name in candidates:
         try:
-            profiles = browsercookies.list_profiles(name)
+            store = browsercookies.open_browser(name, server)
         except browsercookies.MissingLibraryError as e:
             raise click.ClickException(str(e))
         except browsercookies.BrowserReadError as e:
             if show_read_errors:
                 problems.append(f"{name} could not be read: {e}")
             continue
+        profiles = browsercookies.list_profiles(store)
         found_session = False
         for profile in profiles:
             label = name if profile.name is None else f'{name} (profile "{profile.name}")'
             try:
                 cookies = browsercookies.read_session_cookies(
-                    name, server, cookie_names + extra_cookies, profile.cookie_file
+                    store, server, cookie_names + extra_cookies, profile.cookie_file
                 )
             except browsercookies.BrowserReadError as e:
                 if show_read_errors:

@@ -44,7 +44,6 @@ BROWSER_CLASSES = {
     "librewolf": "LibreWolf",
     "safari": "Safari",
 }
-FIREFOX_BASED = {"firefox", "librewolf"}
 
 Profile = namedtuple("Profile", ["name", "cookie_file"])
 Profile.__doc__ = """A browser profile: its name as the browser shows it (None if the browser has only one profile) and
@@ -157,46 +156,77 @@ def firefox_profiles(cookie_file):
     return [Profile(entry.split(".", 1)[-1], os.path.join(profiles_dir, entry, "cookies.sqlite")) for entry in folders]
 
 
-def list_profiles(browser):
+def open_browser(browser, server):
     """
-    The profiles of a browser, the one browser_cookie3 reads by default first (Chromium: `Default`; Firefox: the
-    default profile)
-    Params: browser (a name from BROWSERS)
-    Returns: list of Profile
-    Raises: BrowserReadError if the browser's cookies can't be found
+    Create the one browser_cookie3 object of a browser that all its profiles are read with. Its constructor fetches
+    the key the cookies are encrypted with (macOS: from the Keychain, which may ask the user; Windows: DPAPI; Linux:
+    the keyring), so it must run only once per browser.
+    Params: browser (a name from BROWSERS), server (base URL; only cookies of its domain are read)
+    Returns: the browser_cookie3 object, for list_profiles and read_session_cookies
+    Raises: MissingLibraryError, BrowserReadError if the browser isn't installed or its key can't be fetched
     """
     browser_cookie3 = load_library()
     try:
-        default = getattr(browser_cookie3, BROWSER_CLASSES[browser])()
+        return getattr(browser_cookie3, BROWSER_CLASSES[browser])(domain_name=domain_filter(server))
     except Exception as e:  # BrowserCookieError (not installed), but also e.g. OS keyring errors
         raise BrowserReadError(str(e) or type(e).__name__) from e
-    cookie_file = getattr(default, "cookie_file", None)  # Safari has one cookie file per user and no `cookie_file`
+
+
+def domain_filter(server):
+    """
+    The domain browser_cookie3 should read cookies of. It filters by substring: "overleaf.com" also finds cookies for
+    ".overleaf.com" when the server is www.overleaf.com. Cookies of lookalike domains are dropped by domain_matches.
+    """
+    return urlsplit(server).hostname.lower().removeprefix("www.")
+
+
+def list_profiles(store):
+    """
+    The profiles of a browser, the one browser_cookie3 reads by default first (Chromium: `Default`; Firefox: the
+    default profile)
+    Params: store (from open_browser)
+    Returns: list of Profile
+    """
+    cookie_file = getattr(store, "cookie_file", None)  # Safari has one cookie file per user and no `cookie_file`
     if not cookie_file:
         return [Profile(None, None)]
     try:
-        return firefox_profiles(cookie_file) if browser in FIREFOX_BASED else chromium_profiles(cookie_file)
+        if hasattr(store, "session_file"):  # Firefox-based
+            return firefox_profiles(cookie_file)
+        return chromium_profiles(cookie_file)
     except OSError:
         return [Profile(None, cookie_file)]
 
 
-def read_session_cookies(browser, server, cookie_names, cookie_file=None):
+def point_at_profile(store, cookie_file):
     """
-    Read the session cookies of an Overleaf server from a browser's cookie store. Only cookies of the server's domain
-    are requested from the browser, and only the given, unexpired ones are returned.
-    Params: browser (a name from BROWSERS), server (base URL), cookie_names (names of the cookies to return),
-            cookie_file (a profile's cookie file, see list_profiles; None for browser_cookie3's default)
-    Returns: dict of cookie name to value, empty if the browser has no session for the server
+    Make the browser_cookie3 object read another profile. Its `load()` reads `cookie_file`; Firefox-based browsers
+    also read the profile's session store (cookies of the running session), whose paths their constructor derives
+    from the cookie file, so they are moved along. Otherwise the session cookies of the default profile would be
+    mixed into another profile's.
     """
-    browser_cookie3 = load_library()
+    store.cookie_file = cookie_file
+    if hasattr(store, "session_file"):
+        profile_dir = os.path.dirname(cookie_file)
+        store.session_file = os.path.join(profile_dir, "sessionstore.js")
+        store.session_file_lz4 = os.path.join(profile_dir, "sessionstore-backups", "recovery.jsonlz4")
 
+
+def read_session_cookies(store, server, cookie_names, cookie_file=None):
+    """
+    Read the session cookies of an Overleaf server from one profile of a browser. Only cookies of the server's domain
+    are requested from the browser (see open_browser), and only the given, unexpired ones are returned.
+    Params: store (from open_browser), server (base URL), cookie_names (names of the cookies to return),
+            cookie_file (a profile's cookie file, see list_profiles; None for the one the store reads by default)
+    Returns: dict of cookie name to value, empty if the profile has no session for the server
+    Raises: BrowserReadError if the profile's cookies can't be read
+    """
     host = urlsplit(server).hostname.lower()
-    # browser_cookie3 filters by substring: "overleaf.com" also finds cookies for ".overleaf.com" when the server is
-    # www.overleaf.com. Cookies of lookalike domains are dropped by domain_matches below.
-    domain_filter = host.removeprefix("www.")
     try:
-        jar = getattr(browser_cookie3, browser)(cookie_file=cookie_file, domain_name=domain_filter)
-        cookies = list(jar)
-    except Exception as e:  # BrowserCookieError, but also e.g. sqlite3, OS keyring or decryption errors
+        if cookie_file is not None:
+            point_at_profile(store, cookie_file)
+        cookies = list(store.load())
+    except Exception as e:  # BrowserCookieError, but also e.g. sqlite3 or decryption errors
         raise BrowserReadError(str(e) or type(e).__name__) from e
     return {
         cookie.name: cookie.value
