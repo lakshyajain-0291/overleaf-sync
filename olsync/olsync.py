@@ -238,7 +238,8 @@ def main(ctx, local, remote, project_name, auth_file, legacy_auth_file, sync_pat
     type=click.Choice(["any", *browsercookies.BROWSERS]),
     help="Log in without the login window, using the session of a browser that is already logged in to Overleaf "
     "(e.g. with Google or another single sign-on). Only Overleaf's session cookies are read from the browser. "
-    "All profiles of the browser are searched. Without a name, the supported browsers are tried in turn. Needs the "
+    "All profiles of the browser are searched. Without a name, the supported browsers are tried in turn until one is "
+    "logged in. Needs the "
     "`browser` extra.",
 )
 @server_option
@@ -471,9 +472,11 @@ BROWSER_LOGIN_HINT = (
 
 def find_browser_sessions(browser, server, cookie_names, verbose=False):
     """
-    Find the valid Overleaf sessions of the browsers that are logged in. Every profile of the browser is searched, and
-    each candidate session is validated by fetching the CSRF token, so an expired session in one browser or profile
-    doesn't stop the search. The same account found in several places is listed once.
+    Find the valid Overleaf sessions of a browser that is logged in. Every profile of the browser is searched, and
+    each candidate session is validated by fetching the CSRF token, so an expired session in one profile doesn't stop
+    the search. The same account found in several profiles is listed once. Without a browser name, the browsers are
+    searched in turn until one has a valid session; the others aren't opened, since on macOS each one may ask for
+    the Keychain password.
     Params: browser (a name from browsercookies.BROWSERS, or "any" to try them all), server, cookie_names (session
             cookie names of the server, in the order to try), verbose (also list the browsers that could not be read
             when trying them all; most of them are usually not installed)
@@ -524,6 +527,8 @@ def find_browser_sessions(browser, server, cookie_names, verbose=False):
         if not found_session and browser != "any":
             searched = "" if len(profiles) == 1 else f" (searched its {len(profiles)} profiles)"
             problems.append(f"No Overleaf session found in {name}{searched}. Log in to {server} in {name} first.")
+        if found:
+            break
     if found:
         unique = []
         for session in found:

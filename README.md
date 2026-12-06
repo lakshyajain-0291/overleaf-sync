@@ -62,7 +62,7 @@ pip install "overleaf-sync[browser]"
 ols login --browser chrome
 ```
 
-Supported browsers: `chrome`, `firefox`, `edge`, `brave`, `chromium`, `vivaldi`, `opera`, `opera_gx`, `arc`, `librewolf` and `safari`. All profiles of the browser are searched (e.g. a work and a personal Chrome profile), and `ols login --browser` without a name searches all supported browsers. If more than one Overleaf account is logged in, you choose which one to use:
+Supported browsers: `chrome`, `firefox`, `edge`, `brave`, `chromium`, `vivaldi`, `opera`, `opera_gx`, `arc`, `librewolf` and `safari`. All profiles of the browser are searched (e.g. a work and a personal Chrome profile). `ols login --browser` without a name tries the browsers in the order above and uses the first one that is logged in; to use another browser, name it. If more than one Overleaf account is logged in in that browser's profiles, you choose which one to use:
 
 ```
 Found 2 Overleaf sessions:

@@ -171,8 +171,9 @@ def test_without_a_browser_name_the_first_browser_with_a_valid_session_is_used(n
     assert result.exit_code == 0, result.output
     assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "valid"}
     assert f"Using the Overleaf session of {third}." in result.output
-    # All browsers are searched, to offer a choice if more than one is logged in
-    assert [name for name, _ in browsers.calls] == browsercookies.BROWSERS
+    # Stops at the first browser with a valid session
+    assert [name for name, _ in browsers.calls] == [first, second, third]
+    assert browsers.keys_fetched == [first, second, third]
 
 
 def test_no_session_in_any_browser_fails_with_hints(no_pyside, browsers, tmp_path):
@@ -492,23 +493,36 @@ def test_without_a_terminal_the_first_session_is_used_and_the_others_listed(
     assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "personal"}
 
 
-def test_the_choice_spans_browsers_and_lists_each_account_once(no_pyside, browsers, rsps, tmp_path, monkeypatch):
-    """The same account logged in in Chrome and Firefox is offered once (where it was found first)"""
+def test_without_a_name_the_first_logged_in_browser_is_used_and_the_others_are_not_opened(
+    no_pyside, browsers, rsps, tmp_path, monkeypatch
+):
+    """
+    Opening a browser fetches its cookie key (a Keychain prompt on macOS), so the search stops at the first browser
+    with a valid session; all of its profiles are still offered. The same account in two profiles is listed once.
+    """
     from olsync import browsercookies
 
     first, second, third = browsercookies.BROWSERS[:3]
-    browsers.stores[first] = [make_cookie("overleaf_session2", "a1", ".overleaf.com")]
-    browsers.stores[second] = [make_cookie("overleaf_session2", "a2", ".overleaf.com")]
-    browsers.stores[third] = [make_cookie("overleaf_session2", "b", ".overleaf.com")]
-    dashboard_of_accounts(rsps, {"a1": "a@example.com", "a2": "a@example.com", "b": "b@example.com"})
+    files = chrome_user_data(tmp_path / "browser", ["Default", "Profile 1", "Profile 2"])
+    browsers.defaults[second] = files["Default"]
+    browsers.stores[(second, files["Default"])] = [make_cookie("overleaf_session2", "a1", ".overleaf.com")]
+    browsers.stores[(second, files["Profile 1"])] = [make_cookie("overleaf_session2", "a2", ".overleaf.com")]
+    browsers.stores[(second, files["Profile 2"])] = [make_cookie("overleaf_session2", "b", ".overleaf.com")]
+    browsers.stores[third] = [make_cookie("overleaf_session2", "c", ".overleaf.com")]
+    dashboard_of_accounts(
+        rsps, {"a1": "a@example.com", "a2": "a@example.com", "b": "b@example.com", "c": "c@example.com"}
+    )
     monkeypatch.setattr(cli, "is_interactive", lambda: True)
     auth = tmp_path / ".olauth"
     result = invoke("--browser", "--auth-file", str(auth), input="2\n")
     assert result.exit_code == 0, result.output
     assert "Found 2 Overleaf sessions:" in result.output
-    assert f"1) a@example.com ({first})" in result.output
-    assert f"2) b@example.com ({third})" in result.output
+    assert f'1) a@example.com ({second}, profile "Default")' in result.output
+    assert f'2) b@example.com ({second}, profile "Profile 2")' in result.output
+    assert "c@example.com" not in result.output
     assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "b"}
+    # The third browser is never opened, so its key isn't fetched
+    assert browsers.keys_fetched == [first, second]
 
 
 @pytest.mark.parametrize("problem", ["missing folder", "read-only folder"])
