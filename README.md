@@ -73,7 +73,7 @@ Which one should be used? [1]:
 
 The same account logged in in several places is listed once. Without a terminal (e.g. in a script), the first one is used and the others are listed. overleaf-sync reads only Overleaf's session cookies from the browser (via [browser-cookie3](https://github.com/borisbabic/browser_cookie3)), checks that they work, and stores them in `.olauth` like the login window does. This also works for single sign-on accounts and self-hosted servers (`--server`), and doesn't need the `gui` extra.
 
-Some browsers protect their cookies: on macOS, Chromium-based browsers ask for your Keychain password, and Safari needs *Full Disk Access* for the terminal. Chrome and Edge on Windows encrypt their cookies so that only the browser itself can read them; use Firefox there, or copy the cookie yourself as described below.
+Some browsers protect their cookies: on macOS, Chromium-based browsers ask for your Keychain password (once for each browser `ols login --browser` opens), and Safari needs *Full Disk Access* for the terminal. In the Keychain dialog, click **Allow**, not *Always Allow*: *Always Allow* adds `/usr/bin/security` to the access list of the browser's Keychain entry, and from then on any program can read the browser's cookie key through it without asking. Chrome and Edge on Windows encrypt their cookies so that only the browser itself can read them; use Firefox there, or copy the cookie yourself as described below.
 
 ### Login without the login window
 
