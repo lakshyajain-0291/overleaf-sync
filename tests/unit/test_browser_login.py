@@ -479,12 +479,12 @@ def test_the_choice_spans_browsers_and_lists_each_account_once(no_pyside, browse
 
 @pytest.mark.parametrize("problem", ["missing folder", "read-only folder"])
 def test_an_auth_file_that_cannot_be_written_is_explained(no_pyside, browsers, rsps, tmp_path, problem):
+    if problem == "read-only folder" and (sys.platform == "win32" or os.geteuid() == 0):
+        pytest.skip("folder permissions don't stop writing here")
     browsers.stores["chrome"] = [make_cookie("overleaf_session2", "s3cret", ".overleaf.com")]
     dashboard_ok(rsps)
     folder = tmp_path / "login"
     if problem == "read-only folder":
-        if sys.platform == "win32" or os.geteuid() == 0:
-            pytest.skip("folder permissions don't stop writing here")
         folder.mkdir(mode=0o555)
     auth = folder / ".olauth"
     result = invoke("--browser", "chrome", "--auth-file", str(auth))
