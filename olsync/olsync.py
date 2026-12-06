@@ -281,7 +281,13 @@ def login(ctx, auth_file, legacy_auth_file, use_cookie, browser, server, verbose
         )
         # Asked after the spinner has stopped, so the prompt isn't overwritten
         session = choose_browser_session(sessions)
-        auth.save_auth(cookie_path, session["cookies"], session["csrf"], server)
+        try:
+            auth.save_auth(cookie_path, session["cookies"], session["csrf"], server)
+        except OSError as e:
+            raise click.ClickException(
+                f"Could not save the login to `{click.format_filename(cookie_path)}`: {e.strerror or e}. "
+                "Check that the folder exists and that you can write to it, or choose another file with --auth-file."
+            )
         click.echo(f"Using the Overleaf session of {describe_session(session)}.")
         click.echo(
             "Login successful. Cookie persisted as `"
