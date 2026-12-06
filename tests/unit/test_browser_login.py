@@ -168,9 +168,9 @@ def test_without_a_browser_name_the_first_browser_with_a_valid_session_is_used(n
     result = invoke("--browser", "--auth-file", str(auth))
     assert result.exit_code == 0, result.output
     assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "valid"}
-    assert third in result.output
-    # Stops at the first valid session
-    assert [name for name, _ in browsers.calls] == [first, second, third]
+    assert f"Using the Overleaf session of {third}." in result.output
+    # All browsers are searched, to offer a choice if more than one is logged in
+    assert [name for name, _ in browsers.calls] == browsercookies.BROWSERS
 
 
 def test_no_session_in_any_browser_fails_with_hints(no_pyside, browsers, tmp_path):
@@ -327,16 +327,17 @@ def test_the_session_is_found_in_another_chrome_profile(no_pyside, browsers, rsp
     browsers.defaults["chrome"] = files["Default"]
     browsers.stores[("chrome", files["Default"])] = [make_cookie("overleaf_session2", "expired", ".overleaf.com")]
     browsers.stores[("chrome", files["Profile 1"])] = [make_cookie("overleaf_session2", "valid", ".overleaf.com")]
-    browsers.stores[("chrome", files["Profile 17"])] = [make_cookie("overleaf_session2", "other", ".overleaf.com")]
+    browsers.stores[("chrome", files["Profile 17"])] = [make_cookie("unrelated", "x", ".overleaf.com")]
     rsps.add(responses.GET, PROJECT_URL, status=302, headers={"Location": "/login"})
     dashboard_ok(rsps)
     auth = tmp_path / ".olauth"
     result = invoke("--browser", "chrome", "--auth-file", str(auth))
     assert result.exit_code == 0, result.output
     assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "valid"}
-    assert 'Used the Overleaf session of chrome (profile "College")' in result.output
-    # Default first, then stops at the first valid session
-    assert browsers.files_read == [files["Default"], files["Profile 1"]]
+    assert 'Using the Overleaf session of chrome (profile "College").' in result.output
+    assert "Found" not in result.output  # Only one valid session: nothing to choose
+    # Default first, then every other profile
+    assert browsers.files_read == [files["Default"], files["Profile 1"], files["Profile 17"]]
 
 
 def test_no_session_in_any_chrome_profile(no_pyside, browsers, tmp_path):
@@ -387,3 +388,89 @@ def test_a_single_chromium_profile_or_no_profile_folders_have_no_profile_name(tm
     opera.parent.mkdir()
     opera.touch()
     assert browsercookies.chromium_profiles(str(opera)) == [browsercookies.Profile(None, str(opera))]
+
+
+def dashboard_of_accounts(rsps, accounts, url=PROJECT_URL):
+    """The dashboard of the account whose session cookie is sent (`accounts`: session value to email), else /login"""
+    page = (FIXTURES / "dashboard_2026.html").read_text()
+
+    def respond(request):
+        cookies = request.headers.get("Cookie", "")
+        for session, email in accounts.items():
+            if f"={session}" in cookies:
+                return 200, {}, page.replace("<head>", f'<head><meta name="ol-usersEmail" content="{email}">', 1)
+        return 302, {"Location": "/login"}, ""
+
+    rsps.add_callback(responses.GET, url, callback=respond, content_type="text/html")
+
+
+@pytest.fixture
+def three_chrome_profiles(browsers, tmp_path):
+    """Chrome profiles Personal (Default), College and Work, each logged in to a different Overleaf account"""
+    files = chrome_user_data(
+        tmp_path / "google-chrome",
+        ["Default", "Profile 1", "Profile 2"],
+        names={"Default": "Personal", "Profile 1": "College", "Profile 2": "Work"},
+    )
+    browsers.defaults["chrome"] = files["Default"]
+    for folder, session in [("Default", "personal"), ("Profile 1", "college"), ("Profile 2", "work")]:
+        browsers.stores[("chrome", files[folder])] = [make_cookie("overleaf_session2", session, ".overleaf.com")]
+    return {"personal": "me@gmail.example", "college": "me@college.example", "work": "me@work.example"}
+
+
+def test_several_logged_in_profiles_let_the_user_choose(no_pyside, three_chrome_profiles, rsps, tmp_path, monkeypatch):
+    dashboard_of_accounts(rsps, three_chrome_profiles)
+    monkeypatch.setattr(cli, "is_interactive", lambda: True)
+    auth = tmp_path / ".olauth"
+    result = invoke("--browser", "chrome", "--auth-file", str(auth), input="2\n")
+    assert result.exit_code == 0, result.output
+    assert "Found 3 Overleaf sessions:" in result.output
+    assert '1) me@gmail.example (chrome, profile "Personal")' in result.output
+    assert '2) me@college.example (chrome, profile "College")' in result.output
+    assert '3) me@work.example (chrome, profile "Work")' in result.output
+    assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "college"}
+    assert 'Using the Overleaf session of me@college.example (chrome, profile "College").' in result.output
+
+
+def test_choosing_rejects_a_number_out_of_range_and_defaults_to_the_first(
+    no_pyside, three_chrome_profiles, rsps, tmp_path, monkeypatch
+):
+    dashboard_of_accounts(rsps, three_chrome_profiles)
+    monkeypatch.setattr(cli, "is_interactive", lambda: True)
+    auth = tmp_path / ".olauth"
+    result = invoke("--browser", "chrome", "--auth-file", str(auth), input="7\n\n")
+    assert result.exit_code == 0, result.output
+    assert "7 is not in the range 1<=x<=3" in result.output
+    assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "personal"}
+
+
+def test_without_a_terminal_the_first_session_is_used_and_the_others_listed(
+    no_pyside, three_chrome_profiles, rsps, tmp_path, monkeypatch
+):
+    dashboard_of_accounts(rsps, three_chrome_profiles)
+    monkeypatch.setattr(cli, "is_interactive", lambda: False)
+    auth = tmp_path / ".olauth"
+    result = invoke("--browser", "chrome", "--auth-file", str(auth))
+    assert result.exit_code == 0, result.output
+    assert "Found 3 Overleaf sessions; using the first one" in result.output
+    assert "me@work.example" in result.output
+    assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "personal"}
+
+
+def test_the_choice_spans_browsers_and_lists_each_account_once(no_pyside, browsers, rsps, tmp_path, monkeypatch):
+    """The same account logged in in Chrome and Firefox is offered once (where it was found first)"""
+    from olsync import browsercookies
+
+    first, second, third = browsercookies.BROWSERS[:3]
+    browsers.stores[first] = [make_cookie("overleaf_session2", "a1", ".overleaf.com")]
+    browsers.stores[second] = [make_cookie("overleaf_session2", "a2", ".overleaf.com")]
+    browsers.stores[third] = [make_cookie("overleaf_session2", "b", ".overleaf.com")]
+    dashboard_of_accounts(rsps, {"a1": "a@example.com", "a2": "a@example.com", "b": "b@example.com"})
+    monkeypatch.setattr(cli, "is_interactive", lambda: True)
+    auth = tmp_path / ".olauth"
+    result = invoke("--browser", "--auth-file", str(auth), input="2\n")
+    assert result.exit_code == 0, result.output
+    assert "Found 2 Overleaf sessions:" in result.output
+    assert f"1) a@example.com ({first})" in result.output
+    assert f"2) b@example.com ({third})" in result.output
+    assert olauth.load_auth(auth)["cookies"] == {"overleaf_session2": "b"}

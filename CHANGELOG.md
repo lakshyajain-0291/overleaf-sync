@@ -10,7 +10,8 @@ All notable changes to this project are documented here. The format is based on
 
 - `ols login --browser [NAME]` logs in with the session of a browser that is already logged in to Overleaf (Chrome,
   Firefox, Edge, Brave, …), so you don't have to log in again in the login window, e.g. with Google (#130). All
-  profiles of the browser are searched, not only the default one. Needs the new `browser` extra:
+  profiles of the browser are searched, not only the default one; if several Overleaf accounts are logged in, you
+  choose which one to use. Needs the new `browser` extra:
   `pip install "overleaf-sync[browser]"`.
 
 ## [2.0.1] - 2026-10-28

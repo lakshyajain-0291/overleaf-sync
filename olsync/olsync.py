@@ -272,16 +272,22 @@ def login(ctx, auth_file, legacy_auth_file, use_cookie, browser, server, verbose
         return
     if browser:
         cookie_names = OVERLEAF_COM_SESSION_COOKIES if server == BASE_URL else SELF_HOSTED_SESSION_COOKIES
-        used_browser = execute_action(
-            lambda: browser_login_handler(browser, cookie_path, server, cookie_names, verbose),
-            "Login",
-            "Login successful. Cookie persisted as `"
-            + click.format_filename(cookie_path)
-            + "`. You may now sync your project.",
+        sessions = execute_action(
+            lambda: find_browser_sessions(browser, server, cookie_names, verbose),
+            "Looking for Overleaf sessions",
+            "",
             "Login failed.",
             verbose,
         )
-        click.echo(f"Used the Overleaf session of {used_browser}.")
+        # Asked after the spinner has stopped, so the prompt isn't overwritten
+        session = choose_browser_session(sessions)
+        auth.save_auth(cookie_path, session["cookies"], session["csrf"], server)
+        click.echo(f"Using the Overleaf session of {describe_session(session)}.")
+        click.echo(
+            "Login successful. Cookie persisted as `"
+            + click.format_filename(cookie_path)
+            + "`. You may now sync your project."
+        )
         return
     olbrowserlogin = load_browser_login()
     click.clear()
@@ -457,21 +463,22 @@ BROWSER_LOGIN_HINT = (
 )
 
 
-def browser_login_handler(browser, path, server, cookie_names, verbose=False):
+def find_browser_sessions(browser, server, cookie_names, verbose=False):
     """
-    Store the Overleaf session of a browser that is logged in. Every profile of the browser is searched, and each
-    candidate session is validated by fetching the CSRF token, so an expired session in one browser or profile doesn't
-    stop the search.
-    Params: browser (a name from browsercookies.BROWSERS, or "any" to try them all), path (auth file), server,
-            cookie_names (session cookie names of the server, in the order to try), verbose (also list the
-            browsers that could not be read when trying them all; most of them are usually not installed)
-    Returns: the browser (and profile) whose session was stored, e.g. `chrome (profile "Work")`; raises a
-             ClickException otherwise
+    Find the valid Overleaf sessions of the browsers that are logged in. Every profile of the browser is searched, and
+    each candidate session is validated by fetching the CSRF token, so an expired session in one browser or profile
+    doesn't stop the search. The same account found in several places is listed once.
+    Params: browser (a name from browsercookies.BROWSERS, or "any" to try them all), server, cookie_names (session
+            cookie names of the server, in the order to try), verbose (also list the browsers that could not be read
+            when trying them all; most of them are usually not installed)
+    Returns: list of {"browser", "profile" (None if the browser has one), "email", "cookies", "csrf"}, at least one;
+             raises a ClickException otherwise
     """
     candidates = browsercookies.BROWSERS if browser == "any" else [browser]
     extra_cookies = [OVERLEAF_COM_LOAD_BALANCER_COOKIE] if server == BASE_URL else []
     show_read_errors = browser != "any" or verbose
     problems = []
+    found = []
     for name in candidates:
         try:
             profiles = browsercookies.list_profiles(name)
@@ -499,16 +506,24 @@ def browser_login_handler(browser, path, server, cookie_names, verbose=False):
             for session_name in sessions:
                 login_cookies = {session_name: cookies[session_name]}
                 login_cookies.update({extra: cookies[extra] for extra in extra_cookies if extra in cookies})
-                csrf = OverleafClient(login_cookies, base_url=server).fetch_csrf()
-                if csrf is not None:
-                    auth.save_auth(path, login_cookies, csrf, server)
-                    return label
-            problems.append(
-                f"{label} is not logged in to {server} any more (its session has expired). Log in there again."
-            )
+                account = OverleafClient(login_cookies, base_url=server).fetch_account()
+                if account is not None:
+                    found.append({"browser": name, "profile": profile.name, "cookies": login_cookies, **account})
+                    break
+            else:
+                problems.append(
+                    f"{label} is not logged in to {server} any more (its session has expired). Log in there again."
+                )
         if not found_session and browser != "any":
             searched = "" if len(profiles) == 1 else f" (searched its {len(profiles)} profiles)"
             problems.append(f"No Overleaf session found in {name}{searched}. Log in to {server} in {name} first.")
+    if found:
+        unique = []
+        for session in found:
+            same = (lambda other: other["email"] == session["email"]) if session["email"] else (lambda other: False)
+            if not any(same(other) for other in unique):
+                unique.append(session)
+        return unique
     if browser == "any":
         problems.insert(
             0,
@@ -516,6 +531,44 @@ def browser_login_handler(browser, path, server, cookie_names, verbose=False):
             "browser to see why it can't be used, e.g. ols login --browser chrome",
         )
     raise click.ClickException("\n".join(problems + [BROWSER_LOGIN_HINT]))
+
+
+def describe_session(session):
+    """e.g. `ada@example.com (chrome, profile "Work")`; `chrome (profile "Work")` if the server doesn't show the email"""
+    where = (
+        session["browser"] if session["profile"] is None else f'{session["browser"]}, profile "{session["profile"]}"'
+    )
+    if session["email"]:
+        return f"{session['email']} ({where})"
+    return where if session["profile"] is None else f'{session["browser"]} (profile "{session["profile"]}")'
+
+
+def is_interactive():
+    """True if the user can answer a prompt (stdin is a terminal)"""
+    return sys.stdin.isatty()
+
+
+def choose_browser_session(sessions):
+    """
+    Let the user choose one of several sessions found in the browsers; without a terminal, the first one is used
+    Params: sessions (from find_browser_sessions)
+    Returns: the chosen session
+    """
+    if len(sessions) == 1:
+        return sessions[0]
+    if not is_interactive():
+        click.echo(
+            f"Found {len(sessions)} Overleaf sessions; using the first one. Run `ols login --browser` in a terminal "
+            "to choose:"
+        )
+        for session in sessions:
+            click.echo(f"  - {describe_session(session)}")
+        return sessions[0]
+    click.echo(f"Found {len(sessions)} Overleaf sessions:")
+    for number, session in enumerate(sessions, start=1):
+        click.echo(f"  {number}) {describe_session(session)}")
+    number = click.prompt("Which one should be used?", type=click.IntRange(1, len(sessions)), default=1)
+    return sessions[number - 1]
 
 
 def delete_file(path):
@@ -865,7 +918,8 @@ def execute_action(action, progress_message, success_message, fail_message, verb
             success = False
 
         if success:
-            spinner.write(success_message)
+            if success_message:
+                spinner.write(success_message)
             spinner.ok("✅ ")
         else:
             spinner.fail("💥 ")

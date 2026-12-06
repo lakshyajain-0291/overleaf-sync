@@ -62,7 +62,16 @@ pip install "overleaf-sync[browser]"
 ols login --browser chrome
 ```
 
-Supported browsers: `chrome`, `firefox`, `edge`, `brave`, `chromium`, `vivaldi`, `opera`, `opera_gx`, `arc`, `librewolf` and `safari`. All profiles of the browser are searched (e.g. a work and a personal Chrome profile), the default one first, and the first session that Overleaf accepts is used; the output names the profile. `ols login --browser` without a name tries the browsers in turn and uses the first one that is logged in. overleaf-sync reads only Overleaf's session cookies from the browser (via [browser-cookie3](https://github.com/borisbabic/browser_cookie3)), checks that they work, and stores them in `.olauth` like the login window does. This also works for single sign-on accounts and self-hosted servers (`--server`), and doesn't need the `gui` extra.
+Supported browsers: `chrome`, `firefox`, `edge`, `brave`, `chromium`, `vivaldi`, `opera`, `opera_gx`, `arc`, `librewolf` and `safari`. All profiles of the browser are searched (e.g. a work and a personal Chrome profile), and `ols login --browser` without a name searches all supported browsers. If more than one Overleaf account is logged in, you choose which one to use:
+
+```
+Found 2 Overleaf sessions:
+  1) me@gmail.com (chrome, profile "Personal")
+  2) me@university.edu (chrome, profile "University")
+Which one should be used? [1]:
+```
+
+The same account logged in in several places is listed once. Without a terminal (e.g. in a script), the first one is used and the others are listed. overleaf-sync reads only Overleaf's session cookies from the browser (via [browser-cookie3](https://github.com/borisbabic/browser_cookie3)), checks that they work, and stores them in `.olauth` like the login window does. This also works for single sign-on accounts and self-hosted servers (`--server`), and doesn't need the `gui` extra.
 
 Some browsers protect their cookies: on macOS, Chromium-based browsers ask for your Keychain password, and Safari needs *Full Disk Access* for the terminal. Chrome and Edge on Windows encrypt their cookies so that only the browser itself can read them; use Firefox there, or copy the cookie yourself as described below.
 
